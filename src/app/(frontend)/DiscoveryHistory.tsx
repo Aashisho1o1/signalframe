@@ -12,6 +12,9 @@ export type HistoryView = (typeof historyViews)[number]
 /** Where a company was opened from, so the seller can carry on from the same row. */
 export type HistoryPlace = { view: HistoryView; query: string; id: string; day: string; order: string[]; scrollY: number }
 
+/** An unsaved company, kept in memory while the seller checks a duplicate. */
+export type Draft = { values: Record<string, string>; prep: boolean }
+
 export const dateLabel = (day: string, weekday = false) => new Intl.DateTimeFormat("en-US", {
   ...(weekday ? { weekday: "long" as const } : { year: "numeric" as const }),
   month: "long", day: "numeric", timeZone: "UTC",
@@ -29,8 +32,8 @@ export function dueCount(companies: HistoryCompany[], today: string) {
   return companies.filter(c => c.bucket !== "Ruled out" && c.followUpOn && c.followUpOn <= today).length
 }
 
-export function DiscoveryHistory({ companies, today, demo, view, onView, query, onQuery, returnTo, entry, onEntry, onOpen, onBack }: {
-  companies: HistoryCompany[]; today: string; demo: boolean; view: HistoryView; onView: (view: HistoryView) => void; query: string; onQuery: (query: string) => void; returnTo: HistoryPlace | null; entry: boolean; onEntry: (entry: boolean) => void; onOpen: (id: string, place?: HistoryPlace) => void; onBack: () => void
+export function DiscoveryHistory({ companies, today, demo, view, onView, query, onQuery, returnTo, draft, onDraft, entry, onEntry, onOpen, onBack }: {
+  companies: HistoryCompany[]; today: string; demo: boolean; view: HistoryView; onView: (view: HistoryView) => void; query: string; onQuery: (query: string) => void; returnTo: HistoryPlace | null; draft: Draft | null; onDraft: (draft: Draft | null) => void; entry: boolean; onEntry: (entry: boolean) => void; onOpen: (id: string, place?: HistoryPlace | "draft") => void; onBack: () => void
 }) {
   const [message, setFeedback] = useState<{ text: string; existing?: string; saved?: boolean }>({ text: "" })
   // Errors belong to the form and the success note to the list, so neither lingers in the other.
@@ -77,6 +80,7 @@ export function DiscoveryHistory({ companies, today, demo, view, onView, query, 
   }, [message])
 
   function showForm(open: boolean) {
+    if (!open) onDraft(null)
     onEntry(open)
     setFeedback({ text: "" })
     requestAnimationFrame(() => { document.getElementById("history-title")?.focus({ preventScroll: true }); window.scrollTo(0, 0) })
@@ -94,7 +98,7 @@ export function DiscoveryHistory({ companies, today, demo, view, onView, query, 
         </button>)}
       </div>
       <label className="mt-4 block text-sm text-stone">Search history
-        <input type="search" className={inputStyle} placeholder="Company, trade or notes" value={query} onChange={e => onQuery(e.target.value)} />
+        <input type="search" className={`${inputStyle} placeholder:text-stone`} placeholder="Company, trade or notes" value={query} onChange={e => onQuery(e.target.value)} />
       </label>
       </>}
     </aside>
@@ -110,7 +114,7 @@ export function DiscoveryHistory({ companies, today, demo, view, onView, query, 
           try {
             const result = await addLead(form)
             if (result.ok) {
-              onEntry(false); onView("All discoveries"); onQuery(""); setFeedback({ text: "Company recorded and added to the queue.", saved: true }); router.refresh()
+              onDraft(null); onEntry(false); onView("All discoveries"); onQuery(""); setFeedback({ text: "Company recorded and added to the queue.", saved: true }); router.refresh()
             } else setFeedback({ text: result.error, existing: result.existing == null ? undefined : String(result.existing) })
           } catch { setFeedback({ text: "Couldn’t save this company. Please try again." }) }
         })
@@ -120,18 +124,22 @@ export function DiscoveryHistory({ companies, today, demo, view, onView, query, 
           ["trade", "Trade", "text", 80], ["foundOn", "Date found", "date", 10],
           ["website", "Company website or source link", "text", 500], ["phone", "Phone (optional)", "tel", 40],
         ].map(([name, label, type, max], index) => <label key={name} className="block min-w-0 text-sm leading-6 text-stone">{label}
-          <input className={`${inputStyle} placeholder:text-stone`} placeholder={name === "place" ? "Tampa, FL" : undefined} name={String(name)} type={String(type)} maxLength={Number(max)} required={index < 5} defaultValue={name === "foundOn" ? today : undefined} />
+          <input className={`${inputStyle} placeholder:text-stone`} placeholder={name === "place" ? "Example: Tampa, FL" : undefined} name={String(name)} type={String(type)} maxLength={Number(max)} required={index < 5} defaultValue={draft?.values[String(name)] ?? (name === "foundOn" ? today : undefined)} />
         </label>)}
         {/* Closed fields keep their text and are still submitted. */}
-        <details className="min-w-0 sm:col-span-2">
+        <details open={draft?.prep} className="min-w-0 sm:col-span-2">
           <summary className="min-h-11 w-fit cursor-pointer py-2.5 text-sm leading-6 text-stone hover:text-ink">Add call prep (optional)</summary>
           <div className="grid gap-y-4 pt-2 pb-4">
-            <label className="block min-w-0 text-sm leading-6 text-stone">What to ask<input className={inputStyle} name="ask" type="text" maxLength={320} /></label>
-            <label className="block min-w-0 text-sm leading-6 text-stone">Why it’s worth a call<input className={inputStyle} name="why" type="text" maxLength={1000} /></label>
+            <label className="block min-w-0 text-sm leading-6 text-stone">What to ask<input className={inputStyle} name="ask" type="text" defaultValue={draft?.values.ask} maxLength={320} /></label>
+            <label className="block min-w-0 text-sm leading-6 text-stone">Why it’s worth a call<input className={inputStyle} name="why" type="text" defaultValue={draft?.values.why} maxLength={1000} /></label>
           </div>
         </details>
         <p ref={errorRef} role="status" className={feedback.text ? "text-sm leading-6 text-stone sm:col-span-2" : "sr-only"}>{feedback.text}
-          {feedback.existing && <button type="button" className={`${linkStyle} ml-2`} onClick={() => onOpen(feedback.existing!)}>Open existing company</button>}
+          {feedback.existing && <button type="button" className={`${linkStyle} ml-2`} onClick={event => {
+            const form = event.currentTarget.form!
+            onDraft({ values: Object.fromEntries([...new FormData(form)].map(([name, value]) => [name, String(value)])), prep: !!form.querySelector("details")?.open })
+            onOpen(feedback.existing!, "draft")
+          }}>Open existing company</button>}
         </p>
         <button type="submit" className={`${saveStyle} justify-self-start`} disabled={pending}>{pending ? "Saving…" : "Save company"}</button>
       </form> : <>

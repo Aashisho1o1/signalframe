@@ -1,10 +1,10 @@
 'use client'
 
-import { useRef, useState, useSyncExternalStore, useTransition } from "react"
+import { useEffect, useReducer, useRef, useState, useSyncExternalStore, useTransition } from "react"
 import { useRouter } from "next/navigation"
 import { leadOutcomes } from "@/lib/lead-fields"
 import type { Lead } from "@/payload-types"
-import { DiscoveryHistory, dateLabel, dueCount, inputStyle, latestContact, saveStyle, type Contact, type HistoryPlace, type HistoryView } from "./DiscoveryHistory"
+import { DiscoveryHistory, dateLabel, dueCount, inputStyle, latestContact, saveStyle, type Contact, type Draft, type HistoryPlace, type HistoryView } from "./DiscoveryHistory"
 import { updateLead } from "./lead-actions"
 
 type Bucket = "Queue" | "Worked" | "Ruled out"
@@ -112,6 +112,9 @@ const historyReturnLabel: Record<HistoryView, string> = {
   "All discoveries": "Back to discoveries", "Recent contacts": "Back to recent contacts", "Follow-ups": "Back to follow-ups",
 }
 
+// Changes once a save has reached the screen.
+const progress = (c: Company) => [c.bucket, c.step, c.phone, c.followUpOn, c.contacts?.length].join("|")
+
 const quiet = "inline-flex min-h-11 items-center text-sm text-stone hover:text-ink hover:underline underline-offset-4"
 const primary = "inline-flex min-h-12 items-center justify-center rounded-[2px] bg-indigo px-6 text-base font-medium text-paper hover:underline underline-offset-4 disabled:cursor-not-allowed disabled:opacity-60"
 
@@ -144,7 +147,10 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
   const [history, setHistory] = useState(false)
   const [historyView, setHistoryView] = useState<HistoryView>("All discoveries")
   const [historyQuery, setHistoryQuery] = useState("")
-  const [historyReturn, setHistoryReturn] = useState<HistoryPlace | null>(null)
+  const [historyReturn, setHistoryReturn] = useState<HistoryPlace | "draft" | null>(null)
+  const [draft, setDraft] = useState<Draft | null>(null)
+  // The company being worked and the list order when it was opened, since each step can move it to another group.
+  const [trail, setTrail] = useState<{ id: string; order: string[] } | null>(null)
   const [recordHistory, setRecordHistory] = useState(false)
   const [logging, setLogging] = useState(false)
   const [pending, startTransition] = useTransition()
@@ -156,6 +162,14 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
   const logHeadingRef = useRef<HTMLHeadingElement>(null)
   const logButtonRef = useRef<HTMLButtonElement>(null)
   const activeRef = useRef<HTMLButtonElement>(null)
+  const noticeRef = useRef<HTMLParagraphElement>(null)
+  const nextRef = useRef<HTMLButtonElement>(null)
+  const returnRef = useRef<HTMLButtonElement>(null)
+  const primaryRef = useRef<HTMLButtonElement>(null)
+  const fieldRef = useRef<HTMLElement>(null)
+  const saving = useRef<{ id: string; before: string } | null>(null)
+  const afterRef = useRef<(() => void) | null>(null)
+  const [, rerender] = useReducer((count: number) => count + 1, 0)
   const entryId = useRef("")
 
   const tradeOptions = [...new Set(companies.map(c => c.trade))].sort()
@@ -166,12 +180,69 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
   // Same order as the index: by readiness in the queue, with samples after real leads.
   const ordered = [...visible].sort((a, b) =>
     (bucket === "Queue" ? states.indexOf(readiness(a)) - states.indexOf(readiness(b)) : 0) || Number(isSample(a)) - Number(isSample(b)))
-  const company = visible.find(c => c.id === selected) ?? ordered.find(c => !isSample(c)) ?? ordered[0]
+  // A company stays open after a save moves it out of this list, until the seller chooses to move on.
+  const company = visible.find(c => c.id === selected) ?? (trail && trail.id === selected ? companies.find(c => c.id === selected) : undefined) ??
+    ordered.find(c => !isSample(c)) ?? ordered[0]
+  const order = trail && trail.id === company?.id && trail.order.includes(trail.id) ? trail.order : ordered.map(c => c.id)
+  const others = ordered.filter(c => c.id !== company?.id && (!isSample(c) || (company && isSample(company))))
+  const nextUp = bucket === "Queue" && company && !historyReturn ?
+    order.slice(order.indexOf(company.id) + 1).flatMap(id => others.find(c => c.id === id) ?? [])[0] ?? others[0] : undefined
+  const place = company && ordered.includes(company) ? company.id : nextUp?.id
+  const toLog = bucket === "Queue" ? ordered.filter(c => c.step === 3) : []
   const due = dueCount(companies, today)
   const prospect = prospects.find(p => !companies.some(c => c.id === p.id))
 
+  // Focus and scroll changes wait for the screen they apply to, and a later action replaces an earlier one.
+  function afterRender(run: () => void) {
+    afterRef.current = run
+    rerender()
+  }
+  useEffect(() => {
+    const run = afterRef.current
+    afterRef.current = null
+    run?.()
+  })
+
+  // The control that was used may be gone or disabled once a save lands, so move focus to the next thing to do.
+  useEffect(() => {
+    const saved = saving.current
+    if (!saved || !company || saved.id !== company.id || progress(company) === saved.before) return
+    saving.current = null
+    const focused = document.activeElement
+    if (focused && focused !== document.body && !focused.matches(":disabled")) return
+    if (company.bucket === "Queue") {
+      (logHeadingRef.current ?? fieldRef.current ?? primaryRef.current)?.focus()
+      return
+    }
+    revealDetail()
+    ;(nextRef.current ?? returnRef.current ?? logButtonRef.current ?? detailRef.current)?.focus({ preventScroll: true })
+  })
+
+  // Call before a change to a company, so the page can keep its place.
+  function begin(c: Company) {
+    setSelected(c.id)
+    if (trail?.id !== c.id) setTrail({ id: c.id, order: ordered.map(item => item.id) })
+    saving.current = { id: c.id, before: progress(c) }
+  }
+
+  function fail(error: string) {
+    saving.current = null
+    setNotice(error)
+    afterRender(() => {
+      noticeRef.current?.scrollIntoView({ block: "nearest" })
+      if (document.activeElement === document.body || document.activeElement?.matches(":disabled")) noticeRef.current?.focus({ preventScroll: true })
+    })
+  }
+
+  // From a button or the keyboard, focus follows the seller into the company even if it is already in view.
+  function moveTo(id: string) {
+    select(id)
+    afterRender(() => { revealDetail(); detailRef.current?.focus({ preventScroll: true }) })
+  }
+
   function select(id: string) {
     setSelected(id)
+    setTrail({ id, order: ordered.map(c => c.id) })
     setHistoryReturn(null)
     setFinding(false)
     setMobileDetail(true)
@@ -181,7 +252,7 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
     setNotice("")
     setLogging(false)
     entryId.current = ""
-    requestAnimationFrame(revealDetail)
+    afterRender(revealDetail)
   }
 
   // Only for a deliberate selection. If the company is already on screen, the page and focus stay put.
@@ -192,7 +263,8 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
       return
     }
     const heading = headingRef.current?.getBoundingClientRect()
-    if (!heading || (heading.top >= 0 && heading.bottom <= window.innerHeight)) return
+    const top = detailRef.current?.getBoundingClientRect().top ?? 0
+    if (!heading || (top >= 0 && heading.bottom <= window.innerHeight)) return
     detailRef.current?.focus({ preventScroll: true })
     detailRef.current?.scrollIntoView({ block: "start" })
   }
@@ -205,16 +277,16 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
     if (c.recordId == null) return
     const id = c.recordId
     setNotice("")
-    setSelected(c.id)
+    begin(c)
     startTransition(async () => {
       try {
         const result = await updateLead(id, intent, form)
-        if (!result.ok) { setNotice(result.error); return }
+        if (!result.ok) { fail(result.error); return }
         if (intent === "contact") { setLogging(false); entryId.current = "" }
         if (intent === "phone") setNumber("")
         if (noticeAfter) setNotice(noticeAfter)
         router.refresh()
-      } catch { setNotice("Couldn’t save this change. Please try again.") }
+      } catch { fail("Couldn’t save this change. Please try again.") }
     })
   }
 
@@ -225,7 +297,7 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
     setFinding(false)
     setRecordHistory(record)
     setHistory(true)
-    requestAnimationFrame(() => { document.getElementById("history-title")?.focus(); window.scrollTo(0, 0) })
+    afterRender(() => { document.getElementById("history-title")?.focus(); window.scrollTo(0, 0) })
   }
 
   function goHome() {
@@ -234,20 +306,21 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
     resetFilters()
     setBucket("Queue")
     select(demo ? "northgatefire" : "")
-    requestAnimationFrame(() => {
+    afterRender(() => {
       detailRef.current?.focus({ preventScroll: true })
       window.scrollTo(0, 0)
     })
   }
 
-  function returnToHistory(place: HistoryPlace) {
+  function returnToHistory(place: HistoryPlace | "draft") {
+    if (place === "draft") { openHistory(true); return }
     setHistoryView(place.view)
     setHistoryQuery(place.query)
     setRecordHistory(false)
     setHistory(true)
   }
 
-  function openFromHistory(id: string, place?: HistoryPlace) {
+  function openFromHistory(id: string, place?: HistoryPlace | "draft") {
     const existing = companies.find(c => c.id === id)
     if (!existing) { router.refresh(); return }
     resetFilters()
@@ -255,24 +328,25 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
     setHistory(false)
     select(id)
     setHistoryReturn(place ?? null)
-    requestAnimationFrame(() => { detailRef.current?.focus({ preventScroll: true }); window.scrollTo(0, 0) })
+    afterRender(() => { detailRef.current?.focus({ preventScroll: true }); window.scrollTo(0, 0) })
   }
 
   function openSource(c: Company, focusPreview = false) {
     if (c.website) {
       if (isSample(c)) {
         setPreview(c.id)
-        if (focusPreview) requestAnimationFrame(() => sourceRef.current?.focus())
+        if (focusPreview) afterRender(() => sourceRef.current?.focus())
       } else window.open(c.website, "_blank", "noopener,noreferrer")
       if (c.bucket === "Queue" && c.step === 0) persist(c, "open")
       return
     }
     setPreview(c.id)
     if (c.bucket === "Queue" && c.step === 0) update(c.id, { step: 1 })
-    if (focusPreview) requestAnimationFrame(() => sourceRef.current?.focus())
+    if (focusPreview) afterRender(() => sourceRef.current?.focus())
   }
 
   function advance(c: Company) {
+    if (demo) begin(c)
     if (!demo) {
       if (c.step === 0) openSource(c)
       if (c.step === 1) persist(c, "confirm")
@@ -318,7 +392,7 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
   function entry(c: Company) {
     const active = !finding && c.id === company?.id
     return <li key={c.id}>
-      <button ref={active ? activeRef : undefined} type="button" aria-current={active ? "true" : undefined} onClick={() => select(c.id)} className="group relative flex min-h-12 w-full flex-col justify-center text-left leading-6">
+      <button id={`lead-${c.id}`} ref={c.id === place ? activeRef : undefined} type="button" aria-current={active ? "true" : undefined} onClick={event => event.detail === 0 ? moveTo(c.id) : select(c.id)} className="group relative flex min-h-12 w-full flex-col justify-center text-left leading-6">
         {active && <span aria-hidden="true" className="absolute top-3 -left-4 h-4 w-0.5 bg-indigo" />}
         <span className={`text-base font-medium group-hover:text-ink ${active ? "text-ink" : "text-stone"}`}>{c.name}</span>
         <span className="flex flex-wrap items-baseline gap-x-2 text-sm leading-5 text-stone">
@@ -373,13 +447,13 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
           if (!demo) { openHistory(true); return }
           setHistory(false)
           setHistoryReturn(null); setFinding(!finding); setMobileDetail(true); setNotice(""); setPreview(null)
-          requestAnimationFrame(() => detailRef.current?.focus())
+          afterRender(() => detailRef.current?.focus())
         }}>{demo ? (finding && !history ? "Back to the queue" : "Find more companies") : "Record a company"}</button>
         </div>
       </header>
 
-      {history ? <DiscoveryHistory view={historyView} onView={setHistoryView} query={historyQuery} onQuery={setHistoryQuery} returnTo={historyReturn} entry={recordHistory && !demo} onEntry={setRecordHistory} companies={companies} today={today} demo={demo} onOpen={openFromHistory} onBack={() => {
-        setHistory(false); setHistoryReturn(null); setMobileDetail(true); requestAnimationFrame(() => detailRef.current?.focus())
+      {history ? <DiscoveryHistory view={historyView} onView={setHistoryView} query={historyQuery} onQuery={setHistoryQuery} returnTo={historyReturn === "draft" ? null : historyReturn} draft={draft} onDraft={setDraft} entry={recordHistory && !demo} onEntry={setRecordHistory} companies={companies} today={today} demo={demo} onOpen={openFromHistory} onBack={() => {
+        setHistory(false); setHistoryReturn(null); setMobileDetail(true); afterRender(() => detailRef.current?.focus())
       }} /> : <main className="grid gap-y-8 pb-16 pt-6 md:grid-cols-[256px_minmax(0,496px)] md:gap-x-12 md:pt-12 lg:gap-x-20 xl:grid-cols-[296px_minmax(0,496px)] xl:gap-x-24">
         <aside aria-label="Company index" className={`${mobileDetail ? "hidden md:block" : ""} min-w-0`}>
           <nav aria-label="Company views" className="flex flex-wrap items-center justify-between gap-x-2">
@@ -390,14 +464,19 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
             </button>)}
           </nav>
           <div role="search" aria-label="Filter companies" className="mt-2 flex min-w-0 items-center gap-2 border-b border-stone">
-            <input ref={searchRef} type="search" aria-label="Search companies" placeholder="Search" value={query} onChange={e => { setQuery(e.target.value); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 min-w-0 flex-1 text-sm placeholder:text-stone" />
-            <select aria-label="Filter by trade" value={trade} onChange={e => { setTrade(e.target.value); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 w-28 cursor-pointer bg-paper text-sm text-stone hover:text-ink">
+            <input ref={searchRef} type="search" aria-label="Search companies" placeholder="Search" value={query} onChange={e => { setQuery(e.target.value); setTrail(null); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 min-w-0 flex-1 text-sm placeholder:text-stone" />
+            <select aria-label="Filter by trade" value={trade} onChange={e => { setTrade(e.target.value); setTrail(null); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 w-28 cursor-pointer bg-paper text-sm text-stone hover:text-ink">
               <option value="">All trades</option>{tradeOptions.map(t => <option key={t} value={t}>{t}</option>)}
             </select>
-            <select aria-label="Filter by state" value={region} onChange={e => { setRegion(e.target.value); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 w-[80px] cursor-pointer bg-paper text-sm text-stone hover:text-ink">
+            <select aria-label="Filter by state" value={region} onChange={e => { setRegion(e.target.value); setTrail(null); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 w-[80px] cursor-pointer bg-paper text-sm text-stone hover:text-ink">
               <option value="">All states</option>{stateOptions.map(s => <option key={s} value={s}>{s}</option>)}
             </select>
           </div>
+          {toLog.length > 0 && <button type="button" className={`${quiet} mt-2 -mb-4`} onClick={() => {
+            const row = document.getElementById(`lead-${toLog[0].id}`)
+            row?.scrollIntoView({ block: "center" })
+            row?.focus({ preventScroll: true })
+          }}>{toLog.length} result{toLog.length === 1 ? "" : "s"} to log</button>}
           {!visible.length ? <div className="mt-8 text-sm text-stone"><p>No companies match this view.</p>{(query || trade || region) && <button className={quiet} onClick={resetFilters}>Clear filters</button>}</div> :
             bucket === "Queue" ? <div className="mt-6 space-y-4">{states.map(state => {
               const group = ordered.filter(c => readiness(c) === state)
@@ -409,12 +488,12 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
         </aside>
 
         <section ref={detailRef} tabIndex={-1} aria-label="Company detail" className={`${mobileDetail ? "" : "hidden md:block"} min-w-0 scroll-mt-12 focus:outline-none`}>
-          {historyReturn ? <button type="button" className={`${quiet} mb-4`} onClick={() => returnToHistory(historyReturn)}>{historyReturnLabel[historyReturn.view]}</button> :
-          <button type="button" className={`${quiet} mb-4 md:hidden`} onClick={() => { setMobileDetail(false); requestAnimationFrame(() => {
+          {historyReturn ? <button ref={returnRef} type="button" className={`${quiet} mb-4`} onClick={() => returnToHistory(historyReturn)}>{historyReturn === "draft" ? "Back to draft" : historyReturnLabel[historyReturn.view]}</button> :
+          <button type="button" className={`${quiet} mb-4 md:hidden`} onClick={() => { setMobileDetail(false); afterRender(() => {
             activeRef.current?.scrollIntoView({ block: "center" });
             (activeRef.current ?? searchRef.current)?.focus({ preventScroll: true })
           }) }}>Back to company index</button>}
-          <p role="status" className={notice ? "mb-4 text-sm text-stone" : "sr-only"}>{notice}</p>
+          <p ref={noticeRef} tabIndex={-1} role="status" className={notice ? "mb-4 text-sm text-stone" : "sr-only"}>{notice}</p>
           {finding ? <div className="motion-safe:animate-detail pt-2">
             <p className="text-sm text-stone">Sample research</p>
             <h1 className="mt-4 text-[32px] leading-[1.375] font-normal tracking-[-0.025em]">Find more companies</h1>
@@ -463,32 +542,37 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
               </select></label>
               <label className="text-sm text-stone">Conversation notes (optional)<textarea className={inputStyle} name="notes" maxLength={1200} rows={3} /></label>
               <div className="flex flex-wrap items-center gap-4"><button disabled={pending} className={saveStyle} type="submit">{pending ? "Saving…" : "Save contact"}</button>
-                {company.bucket === "Worked" && <button className={quiet} type="button" onClick={() => { setLogging(false); entryId.current = ""; requestAnimationFrame(() => logButtonRef.current?.focus()) }}>Cancel</button>}
+                {company.bucket === "Worked" && <button className={quiet} type="button" onClick={() => { setLogging(false); entryId.current = ""; afterRender(() => logButtonRef.current?.focus()) }}>Cancel</button>}
               </div>
             </form> : company.bucket === "Queue" ? <div className="mt-10">
               <p role="group" aria-label="Call progress" className="text-sm leading-6 text-stone">{steps.map((step, index) =>
                 <span key={step}><span aria-current={index === company.step ? "step" : undefined} className={index === company.step ? "font-medium text-ink" : undefined}>{step}</span>{index === steps.length - 1 ? "." : ", "}</span>
               )}</p>
               {company.step === 2 && !company.phone && <label className="mt-4 flex max-w-64 flex-col text-sm leading-6 text-stone">
-                Phone number <input type="tel" value={number} onChange={e => setNumber(e.target.value)} placeholder="Enter 10 digits" className="min-h-11 border-b border-stone text-base text-ink placeholder:text-stone" />
+                Phone number <input ref={el => { fieldRef.current = el }} type="tel" value={number} onChange={e => setNumber(e.target.value)} placeholder="Enter 10 digits" className="min-h-11 border-b border-stone text-base text-ink placeholder:text-stone" />
               </label>}
               {company.step === 3 && <label className="mt-4 flex max-w-64 flex-col text-sm leading-6 text-stone">
                 Call outcome · no call placed in this demo
-                <select value={outcome} onChange={e => setOutcome(e.target.value)} className="min-h-11 border-b border-stone bg-paper text-base text-ink">
+                <select ref={el => { fieldRef.current = el }} value={outcome} onChange={e => setOutcome(e.target.value)} className="min-h-11 border-b border-stone bg-paper text-base text-ink">
                   <option value="">Choose an outcome</option>{outcomes.map(result => <option key={result}>{result}</option>)}
                 </select>
               </label>}
               <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2">
-                <button type="button" className={primary} disabled={pending || (company.step === 3 && !outcome) || (company.step === 2 && !company.phone && number.replace(/\D/g, "").length !== 10)} onClick={() => advance(company)}>{action}</button>
+                <button ref={primaryRef} type="button" className={primary} disabled={pending || (company.step === 3 && !outcome) || (company.step === 2 && !company.phone && number.replace(/\D/g, "").length !== 10)} onClick={() => advance(company)}>{action}</button>
                 <button type="button" className={`${quiet} underline decoration-hairline`} disabled={pending} onClick={() => {
                   if (!demo) { persist(company, "archive", `${company.name} moved to Ruled out.`); return }
+                  begin(company)
                   update(company.id, { bucket: "Ruled out", outcome: "Not a fit" }); setNotice(`${company.name} moved to Ruled out.`)
                 }}>Not a fit</button>
+                {nextUp && <button type="button" className={quiet} onClick={() => moveTo(nextUp.id)}>Next in queue</button>}
               </div>
             </div> : <div className="mt-8 flex flex-wrap items-center gap-4">
-              {!demo && company.bucket === "Worked" && <button ref={logButtonRef} className={saveStyle} type="button" onClick={() => { setLogging(true); requestAnimationFrame(() => logHeadingRef.current?.focus()) }}>Log another contact</button>}
+              {nextUp && <><button ref={nextRef} type="button" className={primary} aria-describedby="next-company" onClick={() => moveTo(nextUp.id)}>Next in queue</button>
+                <p id="next-company" className="min-w-0 text-sm text-stone">{nextUp.name}</p><span className="w-full" /></>}
+              {!demo && company.bucket === "Worked" && <button ref={logButtonRef} className={nextUp ? `${quiet} underline` : saveStyle} type="button" onClick={() => { setLogging(true); afterRender(() => logHeadingRef.current?.focus()) }}>Log another contact</button>}
               <button type="button" className={`${quiet} underline`} disabled={pending} onClick={() => {
               if (!demo) { persist(company, "return", `${company.name} returned to the queue.`); return }
+              begin(company)
               update(company.id, { bucket: "Queue", outcome: undefined, step: company.step === 3 ? 2 : company.step })
               setNotice(`${company.name} returned to the queue.`)
             }}>Return to queue</button></div>}
