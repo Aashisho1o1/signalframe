@@ -4,11 +4,11 @@ import { useRef, useState, useSyncExternalStore, useTransition } from "react"
 import { useRouter } from "next/navigation"
 import { leadOutcomes } from "@/lib/lead-fields"
 import type { Lead } from "@/payload-types"
-import { DiscoveryHistory, dateLabel, dueCount, inputStyle, latestContact, saveStyle, type Contact, type HistoryView } from "./DiscoveryHistory"
+import { DiscoveryHistory, dateLabel, dueCount, inputStyle, latestContact, saveStyle, type Contact, type HistoryPlace, type HistoryView } from "./DiscoveryHistory"
 import { updateLead } from "./lead-actions"
 
 type Bucket = "Queue" | "Worked" | "Ruled out"
-type Readiness = "Ready to call" | "Confirm source" | "Check first"
+type Readiness = "Ready to call" | "Log result" | "Confirm source" | "Check first"
 type Step = 0 | 1 | 2 | 3
 type Company = {
   id: string
@@ -34,7 +34,7 @@ type Company = {
 }
 
 const buckets: Bucket[] = ["Queue", "Worked", "Ruled out"]
-const states: Readiness[] = ["Ready to call", "Confirm source", "Check first"]
+const states: Readiness[] = ["Ready to call", "Log result", "Confirm source", "Check first"]
 const steps = ["Open the source", "confirm it", "call", "log the result"]
 const outcomes = leadOutcomes
 
@@ -98,13 +98,18 @@ function newEntryId() {
 }
 
 function readiness(company: Company): Readiness {
+  if (company.step === 3) return "Log result"
   return !company.phone || openDoubt(company) ? "Check first" : company.step >= 2 ? "Ready to call" : "Confirm source"
 }
 
 function Status({ state }: { state: Readiness }) {
-  const color = state === "Ready to call" ? "text-moss" : state === "Check first" ? "text-persimmon" : "text-stone"
-  const shape = state === "Ready to call" ? "size-2 rounded-full bg-current" : state === "Check first" ? "h-0.5 w-2 bg-current" : "size-2 rounded-full border border-current"
+  const color = state === "Ready to call" ? "text-moss" : state === "Check first" ? "text-persimmon" : state === "Log result" ? "text-ink" : "text-stone"
+  const shape = state === "Ready to call" ? "size-2 rounded-full bg-current" : state === "Check first" ? "h-0.5 w-2 bg-current" : state === "Log result" ? "size-2 bg-current" : "size-2 rounded-full border border-current"
   return <span className={`inline-flex items-center gap-2 text-sm leading-6 font-medium ${color}`}><span aria-hidden="true" className={shape} />{state}</span>
+}
+
+const historyReturnLabel: Record<HistoryView, string> = {
+  "All discoveries": "Back to discoveries", "Recent contacts": "Back to recent contacts", "Follow-ups": "Back to follow-ups",
 }
 
 const quiet = "inline-flex min-h-11 items-center text-sm text-stone hover:text-ink hover:underline underline-offset-4"
@@ -138,6 +143,8 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
   const [notice, setNotice] = useState("")
   const [history, setHistory] = useState(false)
   const [historyView, setHistoryView] = useState<HistoryView>("All discoveries")
+  const [historyQuery, setHistoryQuery] = useState("")
+  const [historyReturn, setHistoryReturn] = useState<HistoryPlace | null>(null)
   const [recordHistory, setRecordHistory] = useState(false)
   const [logging, setLogging] = useState(false)
   const [pending, startTransition] = useTransition()
@@ -145,6 +152,9 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
   const searchRef = useRef<HTMLInputElement>(null)
   const detailRef = useRef<HTMLElement>(null)
   const sourceRef = useRef<HTMLParagraphElement>(null)
+  const headingRef = useRef<HTMLHeadingElement>(null)
+  const logHeadingRef = useRef<HTMLHeadingElement>(null)
+  const logButtonRef = useRef<HTMLButtonElement>(null)
   const activeRef = useRef<HTMLButtonElement>(null)
   const entryId = useRef("")
 
@@ -152,7 +162,7 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
   const stateOptions = [...new Set(companies.flatMap(c => /, ([A-Z]{2})$/.exec(c.place)?.[1] ?? []))].sort()
   const visible = companies.filter(c => c.bucket === bucket && (!trade || c.trade === trade) &&
     (!region || c.place.endsWith(`, ${region}`)) &&
-    `${c.name} ${c.place} ${c.trade} ${readiness(c)} ${c.why}`.toLowerCase().includes(query.trim().toLowerCase()))
+    `${c.name} ${c.place} ${c.trade} ${c.bucket === "Queue" ? readiness(c) : ""} ${c.why}`.toLowerCase().includes(query.trim().toLowerCase()))
   // Same order as the index: by readiness in the queue, with samples after real leads.
   const ordered = [...visible].sort((a, b) =>
     (bucket === "Queue" ? states.indexOf(readiness(a)) - states.indexOf(readiness(b)) : 0) || Number(isSample(a)) - Number(isSample(b)))
@@ -162,6 +172,7 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
 
   function select(id: string) {
     setSelected(id)
+    setHistoryReturn(null)
     setFinding(false)
     setMobileDetail(true)
     setPreview(null)
@@ -170,9 +181,20 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
     setNotice("")
     setLogging(false)
     entryId.current = ""
+    requestAnimationFrame(revealDetail)
+  }
+
+  // Only for a deliberate selection. If the company is already on screen, the page and focus stay put.
+  function revealDetail() {
     if (window.matchMedia("(max-width: 767px)").matches) {
-      requestAnimationFrame(() => { detailRef.current?.focus({ preventScroll: true }); window.scrollTo(0, 0) })
+      detailRef.current?.focus({ preventScroll: true })
+      window.scrollTo(0, 0)
+      return
     }
+    const heading = headingRef.current?.getBoundingClientRect()
+    if (!heading || (heading.top >= 0 && heading.bottom <= window.innerHeight)) return
+    detailRef.current?.focus({ preventScroll: true })
+    detailRef.current?.scrollIntoView({ block: "start" })
   }
 
   function update(id: string, changes: Partial<Company>) {
@@ -198,6 +220,8 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
 
   function openHistory(record = false, view: HistoryView = "All discoveries") {
     setHistoryView(view)
+    setHistoryQuery("")
+    setHistoryReturn(null)
     setFinding(false)
     setRecordHistory(record)
     setHistory(true)
@@ -216,13 +240,21 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
     })
   }
 
-  function openFromHistory(id: string) {
+  function returnToHistory(place: HistoryPlace) {
+    setHistoryView(place.view)
+    setHistoryQuery(place.query)
+    setRecordHistory(false)
+    setHistory(true)
+  }
+
+  function openFromHistory(id: string, place?: HistoryPlace) {
     const existing = companies.find(c => c.id === id)
     if (!existing) { router.refresh(); return }
     resetFilters()
     setBucket(existing.bucket)
     setHistory(false)
     select(id)
+    setHistoryReturn(place ?? null)
     requestAnimationFrame(() => { detailRef.current?.focus({ preventScroll: true }); window.scrollTo(0, 0) })
   }
 
@@ -292,10 +324,38 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
         <span className="flex flex-wrap items-baseline gap-x-2 text-sm leading-5 text-stone">
           <span>{c.place} · {c.trade}{!demo && isSample(c) ? " · Sample" : ""}</span>
           {c.bucket === "Queue" && (!c.phone || openDoubt(c)) && <span className="text-persimmon">· {!c.phone ? "No phone" : "1 doubt"}</span>}
-          {c.bucket === "Queue" && c.step === 3 && <span className="text-ink">· Log result</span>}
         </span>
       </button>
     </li>
+  }
+
+  function evidence(company: Company) {
+    return <>
+      {company.why && <section className="mt-8" aria-label="Reason to call">
+        <h2 className="text-sm leading-6 font-medium text-stone">Why</h2>
+        <p className="mt-1 max-w-[456px] text-base leading-6">{company.why}</p>
+      </section>}
+
+      {company.quote && <figure className="mt-6">
+        <figcaption className="text-sm leading-6 font-medium text-stone">The page says</figcaption>
+        <blockquote className="mt-1 max-w-[456px] text-base leading-6">&ldquo;{company.quote}&rdquo;</blockquote>
+        <p className="mt-2 break-words text-sm leading-6 text-stone">Source: {company.site}{company.path}, {company.date}</p>
+        {preview === company.id && <p ref={sourceRef} tabIndex={-1} className="mt-2 text-sm leading-6 text-stone">Sample source preview: the excerpt above is fictional.</p>}
+      </figure>}
+    </>
+  }
+
+  function contactHistory(company: Company) {
+    return !!company.contacts?.length && <section className="mt-8" aria-label="Contact history">
+        <h2 className="text-xl font-medium">Contact history</h2>
+        {company.followUpOn && <p className="mt-2 text-sm text-persimmon">Follow-up {dateLabel(company.followUpOn)}{!demo && <button type="button" disabled={pending} onClick={() => persist(company, "clear-follow-up", "Follow-up cleared.")} className={`${quiet} ml-3`}>Clear follow-up</button>}</p>}
+        <ul className="mt-3 space-y-3">{[...company.contacts].reverse().sort((a, b) => b.contactedOn.localeCompare(a.contactedOn)).map((contact, index) =>
+          <li key={`${contact.contactedOn}-${index}`} className="text-sm leading-6">
+            <time className="text-stone" dateTime={contact.contactedOn}>{dateLabel(contact.contactedOn)}</time> · {contact.outcome}
+            {contact.notes && <p className="mt-1 whitespace-pre-wrap">{contact.notes}</p>}
+          </li>
+        )}</ul>
+      </section>
   }
 
   return (
@@ -312,29 +372,29 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
         <button type="button" className={quiet} onClick={() => {
           if (!demo) { openHistory(true); return }
           setHistory(false)
-          setFinding(!finding); setMobileDetail(true); setNotice(""); setPreview(null)
+          setHistoryReturn(null); setFinding(!finding); setMobileDetail(true); setNotice(""); setPreview(null)
           requestAnimationFrame(() => detailRef.current?.focus())
         }}>{demo ? (finding && !history ? "Back to the queue" : "Find more companies") : "Record a company"}</button>
         </div>
       </header>
 
-      {history ? <DiscoveryHistory view={historyView} onView={setHistoryView} entry={recordHistory && !demo} onEntry={setRecordHistory} companies={companies} today={today} demo={demo} onOpen={openFromHistory} onBack={() => {
-        setHistory(false); setMobileDetail(true); requestAnimationFrame(() => detailRef.current?.focus())
+      {history ? <DiscoveryHistory view={historyView} onView={setHistoryView} query={historyQuery} onQuery={setHistoryQuery} returnTo={historyReturn} entry={recordHistory && !demo} onEntry={setRecordHistory} companies={companies} today={today} demo={demo} onOpen={openFromHistory} onBack={() => {
+        setHistory(false); setHistoryReturn(null); setMobileDetail(true); requestAnimationFrame(() => detailRef.current?.focus())
       }} /> : <main className="grid gap-y-8 pb-16 pt-6 md:grid-cols-[256px_minmax(0,496px)] md:gap-x-12 md:pt-12 lg:gap-x-20 xl:grid-cols-[296px_minmax(0,496px)] xl:gap-x-24">
         <aside aria-label="Company index" className={`${mobileDetail ? "hidden md:block" : ""} min-w-0`}>
           <nav aria-label="Company views" className="flex flex-wrap items-center justify-between gap-x-2">
             {buckets.map(item => <button type="button" key={item} aria-pressed={bucket === item} onClick={() => {
-              setBucket(item); setSelected(""); setFinding(false); setPreview(null); setOutcome(""); setNumber(""); setNotice(""); setLogging(false)
+              setBucket(item); setSelected(""); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber(""); setNotice(""); setLogging(false)
             }} className={`min-h-11 whitespace-nowrap text-lg hover:text-ink md:text-base xl:text-lg ${bucket === item ? "font-semibold text-ink" : "font-medium text-stone"}`}>
               {item} <span className="ml-0.5 tabular-nums">{companies.filter(c => c.bucket === item).length}</span>
             </button>)}
           </nav>
           <div role="search" aria-label="Filter companies" className="mt-2 flex min-w-0 items-center gap-2 border-b border-stone">
-            <input ref={searchRef} type="search" aria-label="Search companies" placeholder="Search" value={query} onChange={e => { setQuery(e.target.value); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 min-w-0 flex-1 text-sm placeholder:text-stone" />
-            <select aria-label="Filter by trade" value={trade} onChange={e => { setTrade(e.target.value); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 w-28 cursor-pointer bg-paper text-sm text-stone hover:text-ink">
+            <input ref={searchRef} type="search" aria-label="Search companies" placeholder="Search" value={query} onChange={e => { setQuery(e.target.value); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 min-w-0 flex-1 text-sm placeholder:text-stone" />
+            <select aria-label="Filter by trade" value={trade} onChange={e => { setTrade(e.target.value); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 w-28 cursor-pointer bg-paper text-sm text-stone hover:text-ink">
               <option value="">All trades</option>{tradeOptions.map(t => <option key={t} value={t}>{t}</option>)}
             </select>
-            <select aria-label="Filter by state" value={region} onChange={e => { setRegion(e.target.value); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 w-[80px] cursor-pointer bg-paper text-sm text-stone hover:text-ink">
+            <select aria-label="Filter by state" value={region} onChange={e => { setRegion(e.target.value); setHistoryReturn(null); setFinding(false); setPreview(null); setOutcome(""); setNumber("") }} className="min-h-11 w-[80px] cursor-pointer bg-paper text-sm text-stone hover:text-ink">
               <option value="">All states</option>{stateOptions.map(s => <option key={s} value={s}>{s}</option>)}
             </select>
           </div>
@@ -348,11 +408,12 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
             })}</div> : <ul className="mt-6 space-y-1">{ordered.map(entry)}</ul>}
         </aside>
 
-        <section ref={detailRef} tabIndex={-1} aria-label="Company detail" className={`${mobileDetail ? "" : "hidden md:block"} min-w-0 focus:outline-none`}>
+        <section ref={detailRef} tabIndex={-1} aria-label="Company detail" className={`${mobileDetail ? "" : "hidden md:block"} min-w-0 scroll-mt-12 focus:outline-none`}>
+          {historyReturn ? <button type="button" className={`${quiet} mb-4`} onClick={() => returnToHistory(historyReturn)}>{historyReturnLabel[historyReturn.view]}</button> :
           <button type="button" className={`${quiet} mb-4 md:hidden`} onClick={() => { setMobileDetail(false); requestAnimationFrame(() => {
             activeRef.current?.scrollIntoView({ block: "center" });
             (activeRef.current ?? searchRef.current)?.focus({ preventScroll: true })
-          }) }}>Back to company index</button>
+          }) }}>Back to company index</button>}
           <p role="status" className={notice ? "mb-4 text-sm text-stone" : "sr-only"}>{notice}</p>
           {finding ? <div className="motion-safe:animate-detail pt-2">
             <p className="text-sm text-stone">Sample research</p>
@@ -368,7 +429,7 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
             </> : <p className="mt-4 text-base">All sample companies are in your queue.</p>}
           </div> : company ? <article key={company.id} className="motion-safe:animate-detail pt-2">
             {company.bucket === "Queue" ? <Status state={readiness(company)} /> : <p className="text-sm leading-6 text-stone">{company.bucket} · {company.outcome}</p>}
-            <h1 className="mt-3 text-xl leading-8 font-medium tracking-[-0.015em]">{company.name}</h1>
+            <h1 ref={headingRef} className="mt-3 text-xl leading-8 font-medium tracking-[-0.015em]">{company.name}</h1>
             <div className="mt-1 flex flex-wrap items-baseline gap-x-3 text-sm leading-6 text-stone">
               <span>{company.place} · {company.trade}</span>
               {company.phone && (!isSample(company) && (company.bucket === "Worked" || company.step === 3) ?
@@ -385,29 +446,6 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
               <h2 className="mt-2 max-w-[496px] text-[32px] leading-[1.375] font-normal tracking-[-0.025em] text-pretty">{company.ask || "What should we know about how you handle this work?"}</h2>
             </section>
 
-            {company.why && <section className="mt-8" aria-label="Reason to call">
-              <h2 className="text-sm leading-6 font-medium text-stone">Why</h2>
-              <p className="mt-1 max-w-[456px] text-base leading-6">{company.why}</p>
-            </section>}
-
-            {company.quote && <figure className="mt-6">
-              <figcaption className="text-sm leading-6 font-medium text-stone">The page says</figcaption>
-              <blockquote className="mt-1 max-w-[456px] text-base leading-6">&ldquo;{company.quote}&rdquo;</blockquote>
-              <p className="mt-2 break-words text-sm leading-6 text-stone">Source: {company.site}{company.path}, {company.date}</p>
-              {preview === company.id && <p ref={sourceRef} tabIndex={-1} className="mt-2 text-sm leading-6 text-stone">Sample source preview: the excerpt above is fictional.</p>}
-            </figure>}
-
-            {!!company.contacts?.length && <section className="mt-8" aria-label="Contact history">
-              <h2 className="text-xl font-medium">Contact history</h2>
-              {company.followUpOn && <p className="mt-2 text-sm text-persimmon">Follow-up {dateLabel(company.followUpOn)}{!demo && <button type="button" disabled={pending} onClick={() => persist(company, "clear-follow-up", "Follow-up cleared.")} className={`${quiet} ml-3`}>Clear follow-up</button>}</p>}
-              <ul className="mt-3 space-y-3">{[...company.contacts].reverse().sort((a, b) => b.contactedOn.localeCompare(a.contactedOn)).map((contact, index) =>
-                <li key={`${contact.contactedOn}-${index}`} className="text-sm leading-6">
-                  <time className="text-stone" dateTime={contact.contactedOn}>{dateLabel(contact.contactedOn)}</time> · {contact.outcome}
-                  {contact.notes && <p className="mt-1 whitespace-pre-wrap">{contact.notes}</p>}
-                </li>
-              )}</ul>
-            </section>}
-
             {!demo && (company.bucket === "Worked" ? logging : company.bucket === "Queue" && company.step === 3) ? <form key={company.id} className="mt-8 grid gap-4" onSubmit={event => {
               event.preventDefault()
               const form = new FormData(event.currentTarget)
@@ -415,7 +453,7 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
               form.set("entryId", entryId.current)
               persist(company, "contact", `${company.name}: contact recorded.`, form)
             }}>
-              <h2 className="text-xl font-medium">Log a contact</h2>
+              <h2 ref={logHeadingRef} tabIndex={-1} className="text-xl font-medium">Log a contact</h2>
               <div className="grid min-w-0 gap-4 sm:grid-cols-2">
                 <label className="text-sm text-stone">Contact date<input className={inputStyle} type="date" name="contactedOn" defaultValue={today} required /></label>
                 <label className="text-sm text-stone">Follow-up date (optional)<input className={inputStyle} type="date" name="followUpOn" defaultValue={company.followUpOn && company.followUpOn > today ? company.followUpOn : undefined} /></label>
@@ -425,7 +463,7 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
               </select></label>
               <label className="text-sm text-stone">Conversation notes (optional)<textarea className={inputStyle} name="notes" maxLength={1200} rows={3} /></label>
               <div className="flex flex-wrap items-center gap-4"><button disabled={pending} className={saveStyle} type="submit">{pending ? "Saving…" : "Save contact"}</button>
-                {company.bucket === "Worked" && <button className={quiet} type="button" onClick={() => { setLogging(false); entryId.current = "" }}>Cancel</button>}
+                {company.bucket === "Worked" && <button className={quiet} type="button" onClick={() => { setLogging(false); entryId.current = ""; requestAnimationFrame(() => logButtonRef.current?.focus()) }}>Cancel</button>}
               </div>
             </form> : company.bucket === "Queue" ? <div className="mt-10">
               <p role="group" aria-label="Call progress" className="text-sm leading-6 text-stone">{steps.map((step, index) =>
@@ -448,12 +486,15 @@ export default function App({ savedLeads, today: initialToday = "2026-12-28" }: 
                 }}>Not a fit</button>
               </div>
             </div> : <div className="mt-8 flex flex-wrap items-center gap-4">
-              {!demo && company.bucket === "Worked" && <button className={saveStyle} type="button" onClick={() => setLogging(true)}>Log another contact</button>}
+              {!demo && company.bucket === "Worked" && <button ref={logButtonRef} className={saveStyle} type="button" onClick={() => { setLogging(true); requestAnimationFrame(() => logHeadingRef.current?.focus()) }}>Log another contact</button>}
               <button type="button" className={`${quiet} underline`} disabled={pending} onClick={() => {
               if (!demo) { persist(company, "return", `${company.name} returned to the queue.`); return }
               update(company.id, { bucket: "Queue", outcome: undefined, step: company.step === 3 ? 2 : company.step })
               setNotice(`${company.name} returned to the queue.`)
             }}>Return to queue</button></div>}
+
+            {/* On a follow-up, what was said last matters more than why the company was first worth a call. */}
+            {company.bucket === "Worked" ? <>{contactHistory(company)}{evidence(company)}</> : <>{evidence(company)}{contactHistory(company)}</>}
           </article> : <p className="pt-2 text-base text-stone">No company to show. Choose another view or change your filters.</p>}
         </section>
       </main>}
