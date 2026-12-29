@@ -1,0 +1,10 @@
+{
+  "description": "A sales research tool that helps solo sellers quickly prioritize contractors, decide who to call next, and prepare the right questions.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
